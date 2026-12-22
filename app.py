@@ -1,5 +1,5 @@
 """Website: upload or paste NSL-KDD records and get a risk score and level."""
-import io, os, pickle, secrets
+import io, os, pickle, random, secrets
 from collections import Counter
 import pandas as pd
 import torch
@@ -73,10 +73,11 @@ PAGE = """<!doctype html>
  </form>
 {% else %}
  <p>Logged in as <b>{{ user }}</b> | <a href="/logout">Logout</a></p>
+ <p><a href="/live">Live monitoring (simulation)</a></p>
  <p>Score: 0-20 Low, 20-30 Medium, 30-40 High, 40-100 Critical</p>
  <form method="post" enctype="multipart/form-data">
   <label>Upload a file (predicts automatically)</label>
-  <input type="file" name="file" accept=".txt,.csv" onchange="this.form.submit()">
+  <input type="file" name="file" accept=".txt,.csv,.xlsx" onchange="this.form.submit()">
   <textarea name="text" rows="4" placeholder="Or paste records here"></textarea>
   <button>Predict</button>
  </form>
@@ -111,7 +112,13 @@ def home():
         elif "user" in session:
             try:
                 up = request.files.get("file")
-                text = up.read().decode("utf-8-sig") if up and up.filename else request.form.get("text", "")
+                if up and up.filename.lower().endswith(".xlsx"):
+                    sheet = pd.read_excel(io.BytesIO(up.read()), header=None, nrows=LIMIT)
+                    text = sheet.to_csv(index=False, header=False)
+                elif up and up.filename:
+                    text = up.read().decode("utf-8-sig")
+                else:
+                    text = request.form.get("text", "")
                 if not text.strip():
                     raise ValueError("Choose a file or paste records")
                 rows = predict_text(text)
@@ -120,6 +127,32 @@ def home():
     return render_template_string(PAGE, user=session.get("user"), message=message, rows=rows,
                                   summary=Counter(r[3] for r in rows),
                                   top=max((r[2] for r in rows), default=0))
+
+LIVE = """<!doctype html><title>Live monitoring</title>
+<body style="font-family:Arial;background:#0f172a;color:#e2e8f0;padding:20px">
+<h2>Live monitoring (simulation using test records)</h2><p><a href="/" style="color:#93c5fd">Back</a></p>
+<table cellpadding="6"><thead><tr><th>Time</th><th>Intrusion</th><th>Score</th><th>Level</th></tr></thead><tbody id="t"></tbody></table>
+<script>
+setInterval(async () => {
+  const r = await fetch("/next"); if (!r.ok) return;
+  const d = await r.json(), tr = document.createElement("tr");
+  for (const v of [new Date().toLocaleTimeString(), d.intrusion, d.score, d.level]) tr.insertCell().textContent = v;
+  t.prepend(tr); if (t.rows.length > 15) t.lastChild.remove();
+}, 2000);
+</script>"""
+
+@app.route("/live")
+def live():
+    return LIVE if "user" in session else redirect("/")
+
+@app.route("/next")
+def next_record():
+    if "user" not in session:
+        return {}, 401
+    with open("data/KDDTest+.txt") as f:
+        line = random.choice(f.readlines())
+    _, attack, score, level = predict_text(line)[0]
+    return {"intrusion": attack, "score": score, "level": level}
 
 @app.route("/logout")
 def logout():
