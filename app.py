@@ -1,5 +1,7 @@
-"""Demo website for the project. Run: python app.py  then open http://127.0.0.1:5000"""
-import os, pickle, secrets
+"""Website: upload or paste NSL-KDD records and get a risk score and level."""
+import io, os, pickle, secrets
+from collections import Counter
+import pandas as pd
 import torch
 from flask import Flask, request, session, redirect, render_template_string
 import auth, data
@@ -7,14 +9,11 @@ from model import RNNNet
 
 app = Flask(__name__)
 app.secret_key = secrets.token_hex(16)
-
-for f in ("scaler.pkl", "intrusion.pt", "risk.pt"):
-    if not os.path.exists(f):
-        raise SystemExit(f"{f} not found. Run 'python main.py train' first.")
+app.config["MAX_CONTENT_LENGTH"] = 5 * 1024 * 1024
+LIMIT = 1000   # rows per upload (keeps the free server responsive)
 
 with open("scaler.pkl", "rb") as f:
     scaler = pickle.load(f)
-X, y = data.read("data/KDDTest+.txt")
 
 def load(name, classes):
     m = RNNNet(classes)
@@ -23,17 +22,47 @@ def load(name, classes):
 
 intrusion_model, risk_model = load("intrusion", 2), load("risk", 4)
 
+# score ranges: Low 0-20, Medium 20-30, High 30-40, Critical 40-100
+BANDS = {0: (0, 20), 1: (20, 30), 2: (30, 40), 3: (40, 100)}
+
+def score_of(level, confidence):
+    low, high = BANDS[level]
+    if level == 0:                      # a surer "Low" gives a smaller score
+        return round((1 - confidence) * high, 1)
+    return round(low + confidence * (high - low), 1)
+
+def predict_text(text):
+    df = pd.read_csv(io.StringIO(text.strip()), header=None, sep=r"[,\s]+",
+                     engine="python", nrows=LIMIT)
+    if df.shape[1] < 41:
+        raise ValueError("Each row needs at least 41 values (NSL-KDD format)")
+    X = df.iloc[:, :41]
+    if X.isna().any().any():
+        raise ValueError("Some values are missing")
+    x = torch.tensor(data.transform(X, scaler))
+    rows = []
+    with torch.no_grad():
+        for batch in x.split(256):
+            attacks = intrusion_model(batch).argmax(1).tolist()
+            conf, level = risk_model(batch).softmax(1).max(1)
+            for a, c, l in zip(attacks, conf.tolist(), level.tolist()):
+                rows.append((len(rows) + 1, "Yes" if a else "No",
+                             score_of(l, c), data.RISK_NAMES[l]))
+    return rows
+
 PAGE = """<!doctype html>
 <title>Cyber Security System</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <style>
  body{font-family:Arial;background:#0f172a;color:#e2e8f0;margin:0;padding:20px}
- main{max-width:520px;margin:40px auto;background:#1e293b;padding:28px;border-radius:12px}
- input,button{width:100%;box-sizing:border-box;padding:11px;margin:6px 0;border-radius:6px;border:0}
- button{background:#2563eb;color:white;cursor:pointer} a{color:#93c5fd} td{padding:6px 14px 6px 0}
+ main{max-width:640px;margin:30px auto;background:#1e293b;padding:28px;border-radius:12px}
+ input,textarea,button{width:100%;box-sizing:border-box;padding:11px;margin:6px 0;border-radius:6px;border:0}
+ button{background:#2563eb;color:white;cursor:pointer} a{color:#93c5fd}
+ table{width:100%;border-collapse:collapse} td,th{padding:6px;border-bottom:1px solid #334155;text-align:left}
+ .Low{color:#4ade80}.Medium{color:#facc15}.High{color:#fb923c}.Critical{color:#f87171}
 </style>
 <main>
-<h2>Cyber Security System</h2>
+<h2>Cyber Security Risk Prediction</h2>
 <p>{{ message }}</p>
 {% if not user %}
  <form method="post">
@@ -44,19 +73,27 @@ PAGE = """<!doctype html>
  </form>
 {% else %}
  <p>Logged in as <b>{{ user }}</b> | <a href="/logout">Logout</a></p>
- <form method="post">
-  <input name="row" type="number" min="0" max="{{ last }}" placeholder="Record number (0 to {{ last }})" required>
-  <button name="action" value="check">Check record</button>
+ <p>Score: 0-20 Low, 20-30 Medium, 30-40 High, 40-100 Critical</p>
+ <form method="post" enctype="multipart/form-data">
+  <label>Upload a file (predicts automatically)</label>
+  <input type="file" name="file" accept=".txt,.csv" onchange="this.form.submit()">
+  <textarea name="text" rows="4" placeholder="Or paste records here"></textarea>
+  <button>Predict</button>
  </form>
- {% if result %}
- <table>{% for k, v in result %}<tr><td>{{ k }}</td><td><b>{{ v }}</b></td></tr>{% endfor %}</table>
+ {% if rows %}
+ <h3>{{ rows|length }} records checked</h3>
+ <p>{% for name, n in summary.items() %}<b class="{{ name }}">{{ name }}: {{ n }}</b> &nbsp; {% endfor %}</p>
+ <p>Highest risk score: <b>{{ top }}</b></p>
+ <table><tr><th>Record</th><th>Intrusion</th><th>Risk score</th><th>Level</th></tr>
+ {% for r in rows %}<tr><td>{{ r[0] }}</td><td>{{ r[1] }}</td><td>{{ r[2] }}</td><td class="{{ r[3] }}">{{ r[3] }}</td></tr>{% endfor %}
+ </table>
  {% endif %}
 {% endif %}
 </main>"""
 
 @app.route("/", methods=["GET", "POST"])
 def home():
-    message, result = "", None
+    message, rows = "", []
     if request.method == "POST":
         action = request.form.get("action")
         if action in ("login", "register"):
@@ -71,21 +108,18 @@ def home():
                 session["user"] = name
             else:
                 message = "Authentication failed"
-        elif action == "check" and "user" in session:
-            row = request.form.get("row", type=int)
-            if row is None or not 0 <= row < len(X):
-                message = "Invalid record number"
-            else:
-                x = torch.tensor(data.transform(X.iloc[[row]], scaler))
-                with torch.no_grad():
-                    attack = intrusion_model(x).argmax(1).item()
-                    risk = risk_model(x).argmax(1).item()
-                result = [("Record", row),
-                          ("Intrusion", "Detected" if attack else "Not detected"),
-                          ("Predicted risk", data.RISK_NAMES[risk]),
-                          ("Actual risk in dataset", data.RISK_NAMES[y[row]])]
-    return render_template_string(PAGE, user=session.get("user"), message=message,
-                                  result=result, last=len(X) - 1)
+        elif "user" in session:
+            try:
+                up = request.files.get("file")
+                text = up.read().decode("utf-8-sig") if up and up.filename else request.form.get("text", "")
+                if not text.strip():
+                    raise ValueError("Choose a file or paste records")
+                rows = predict_text(text)
+            except Exception as e:
+                message = f"Could not read the data: {e}"
+    return render_template_string(PAGE, user=session.get("user"), message=message, rows=rows,
+                                  summary=Counter(r[3] for r in rows),
+                                  top=max((r[2] for r in rows), default=0))
 
 @app.route("/logout")
 def logout():
